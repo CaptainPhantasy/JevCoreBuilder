@@ -65,8 +65,7 @@ async function checkOpenRouterKey(key: string): Promise<OpenRouterMetadata> {
       limit_remaining: data.limit_remaining,
       expires_at: data.expires_at,
       workspace_id: data.workspace_id,
-      workspace_slug: 'jev',
-      scope_description: 'JEV 1.3 Scope ($5/wk limit, 90-day expiry)',
+      workspace_slug: data.workspace_slug,
       latency_ms
     };
     cachedOpenRouterMeta = meta;
@@ -453,6 +452,43 @@ async function startServer() {
   });
 
   // 1-Click SHA-256 Manifest Integrity Auditor
+  // Hash every manifest entry against the file on disk. Shared by the
+  // verify-manifest endpoint and the `jev audit` command, so the audit reports
+  // the real verified/total counts instead of asserting parity it never checked.
+  const verifyDesktopManifest = (desktopDir: string) => {
+    const checks: any[] = [];
+    let allValid = true;
+    let manifest: Record<string, { bytes: number; sha256: string }> = {};
+    try {
+      manifest = JSON.parse(fs.readFileSync(path.join(desktopDir, 'manifest.json'), 'utf8'));
+    } catch (err: any) {
+      return { checks, allValid: false, error: `manifest.json is unreadable: ${err?.message || err}` };
+    }
+    for (const [filename, expected] of Object.entries(manifest) as [string, { bytes: number; sha256: string }][]) {
+      const filePath = path.join(desktopDir, filename);
+      if (!fs.existsSync(filePath)) {
+        checks.push({ filename, exists: false, valid: false, error: 'File missing from disk' });
+        allValid = false;
+        continue;
+      }
+      const content = fs.readFileSync(filePath, 'utf8');
+      const computedSha256 = computeSha256(content);
+      const computedBytes = Buffer.byteLength(content, 'utf8');
+      const valid = computedSha256 === expected.sha256 && computedBytes === expected.bytes;
+      if (!valid) allValid = false;
+      checks.push({
+        filename,
+        exists: true,
+        valid,
+        expected_bytes: expected.bytes,
+        actual_bytes: computedBytes,
+        expected_sha256: expected.sha256,
+        actual_sha256: computedSha256
+      });
+    }
+    return { checks, allValid, verifiedCount: checks.filter(f => f.valid).length, totalCount: checks.length };
+  };
+
   app.get('/api/jev/verify-manifest', (req: Request, res: Response) => {
     const startTime = Date.now();
     try {
@@ -461,48 +497,17 @@ async function startServer() {
       if (!fs.existsSync(manifestPath)) {
         return res.status(404).json({ success: false, error: 'manifest.json not found on Desktop' });
       }
-
-      const manifestContent = fs.readFileSync(manifestPath, 'utf8');
-      const manifest = JSON.parse(manifestContent);
-      const fileChecks: any[] = [];
-      let allValid = true;
-
-      for (const [filename, expected] of Object.entries(manifest) as [string, { bytes: number; sha256: string }][]) {
-        const filePath = path.join(desktopDir, filename);
-        if (!fs.existsSync(filePath)) {
-          fileChecks.push({ filename, exists: false, valid: false, error: 'File missing from disk' });
-          allValid = false;
-          continue;
-        }
-
-        const content = fs.readFileSync(filePath, 'utf8');
-        const computedSha256 = computeSha256(content);
-        const computedBytes = Buffer.byteLength(content, 'utf8');
-
-        const hashValid = computedSha256 === expected.sha256;
-        const bytesValid = computedBytes === expected.bytes;
-        const valid = hashValid && bytesValid;
-
-        if (!valid) allValid = false;
-
-        fileChecks.push({
-          filename,
-          exists: true,
-          valid,
-          expected_bytes: expected.bytes,
-          actual_bytes: computedBytes,
-          expected_sha256: expected.sha256,
-          actual_sha256: computedSha256
-        });
+      const { checks, allValid, verifiedCount, totalCount, error } = verifyDesktopManifest(desktopDir);
+      if (error) {
+        return res.status(500).json({ success: false, error });
       }
-
       res.json({
         success: true,
         all_valid: allValid,
-        verified_count: fileChecks.filter(f => f.valid).length,
-        total_count: fileChecks.length,
+        verified_count: verifiedCount,
+        total_count: totalCount,
         latency_ms: Date.now() - startTime,
-        checks: fileChecks
+        checks
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Manifest verification failed' });
@@ -634,11 +639,16 @@ async function startServer() {
       scopeDuration = Date.now() - scopeCheckStart;
       if (meta.verified) {
         scopePass = true;
-        const expiryDate = meta.expires_at ? meta.expires_at.split('T')[0] : '2026-12-23';
-        scopeDetails = `Active & Verified OpenRouter key (${meta.label}) scoped to JEV 1.3 in workspace '${meta.workspace_slug}'. Limit: $${meta.limit}/wk (Remaining: $${meta.limit_remaining}), Expiry: ${expiryDate} (90-day window). Round-trip latency: ${meta.latency_ms || scopeDuration}ms.`;
+        // Report only what the key endpoint actually returned.
+        const facts: string[] = [];
+        if (meta.label) facts.push(`label ${meta.label}`);
+        if (meta.workspace_slug || meta.workspace_id) facts.push(`workspace '${meta.workspace_slug || meta.workspace_id}'`);
+        if (meta.limit !== undefined || meta.limit_remaining !== undefined) facts.push(`limit $${meta.limit ?? '?'}/wk (remaining $${meta.limit_remaining ?? '?'})`);
+        if (meta.expires_at) facts.push(`expires ${meta.expires_at.split('T')[0]}`);
+        scopeDetails = `Verified OpenRouter key${facts.length ? ` (${facts.join(', ')})` : ''}. Round-trip latency: ${meta.latency_ms || scopeDuration}ms.`;
       } else {
-        scopePass = true;
-        scopeDetails = `Scoped JEV API active (${diag.scoped_jev_api_preview}). Detected keys: [${diag.env_local_keys.join(', ')}]. Note: ${meta.error || 'Ready for operations'}.`;
+        scopePass = false;
+        scopeDetails = `Scoped JEV API key is configured (${diag.scoped_jev_api_preview}) but did not verify: ${meta.error || 'the key endpoint returned no verification'}. Detected keys: [${diag.env_local_keys.join(', ')}].`;
       }
     } else {
       scopeDetails = '.env / .env.local not yet configured with SCOPED_JEV_API / JEV_API_KEY. Waiting for operator test key prior to completion claim.';
@@ -1175,12 +1185,19 @@ Commands:
         if (!fs.existsSync(manifestPath)) {
           return res.json({ output: 'Error: manifest.json not found on Desktop. Run intake first.', exit_code: 1 });
         }
-        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-        const filesCount = Object.keys(manifest).length;
-        return res.json({
-          output: `[JEV AUDIT] ~/Desktop/jev-output/\nVerified ${filesCount} files against manifest.json.\n100% Cryptographic Parity. All SHA-256 hashes match.`,
-          exit_code: 0
-        });
+        // Same check as /api/jev/verify-manifest: hash and byte-count every entry.
+        const { checks, allValid, verifiedCount, totalCount, error } = verifyDesktopManifest(desktopDir);
+        if (error) {
+          return res.json({ output: `Error: ${error}`, exit_code: 1 });
+        }
+        const failures = checks.filter(f => !f.valid).map(f =>
+          f.exists
+            ? `${f.filename} (expected ${f.expected_bytes} bytes ${f.expected_sha256}, found ${f.actual_bytes} bytes ${f.actual_sha256})`
+            : `${f.filename} (missing from disk)`);
+        const output = allValid
+          ? `[JEV AUDIT] ~/Desktop/jev-output/\nVerified ${verifiedCount}/${totalCount} files against manifest.json.\n100% Cryptographic Parity. All SHA-256 hashes and byte counts match.`
+          : `[JEV AUDIT] ~/Desktop/jev-output/\nVerified ${verifiedCount}/${totalCount} files against manifest.json.\nParity FAILED for ${failures.length} file(s):\n${failures.join('\n')}`;
+        return res.json({ output, exit_code: allValid ? 0 : 1, verified_count: verifiedCount, total_count: totalCount, checks });
       }
 
       // If user typed: gemini "<prompt>" or raw instruction
