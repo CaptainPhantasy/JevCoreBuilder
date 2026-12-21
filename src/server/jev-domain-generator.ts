@@ -1407,17 +1407,19 @@ def evaluate_with_jev(state: InputProgramState, api_key: Optional[str] = None) -
     return evaluate_locally(state, timestamp)
 
 def evaluate_locally(state: InputProgramState, evaluated_at: str) -> JevDetermination:
-    d = state.model_dump()
-    # Apply rules
+    # Fail closed. The domain's rule logic runs in the TypeScript evaluator and
+    # in the JEV API; this Python package has no copy of it, so an unevaluated
+    # state is never auto-approved. The decision is withheld (allowed=False)
+    # and the caller should retry the API or route the case to a person.
     return JevDetermination(
         decision="${domain.decision_choices[0]}",
-        allowed=True,
-        risk_score=10.0,
+        allowed=False,
+        risk_score=100.0,
         exemption_applied=False,
-        policy_violations=[],
-        grounded_rule_ids=["${domain.rules[0].id}"],
-        confidence=0.95,
-        reasoning_summary="Evaluated via local JEV deterministic rulebook.",
+        policy_violations=["FALLBACK_UNAVAILABLE"],
+        grounded_rule_ids=[],
+        confidence=0.0,
+        reasoning_summary="JEV API unavailable and no deterministic rulebook is embedded in this package; the decision was withheld (fail closed). Retry the API or review manually.",
         evaluated_at=evaluated_at
     )
 \n`;
